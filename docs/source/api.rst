@@ -117,13 +117,15 @@ Common patterns::
     resp.content = b"raw bytes"         # application/octet-stream
 
     # Serve files. Pass root= to jail a user-supplied path under a directory —
-    # a "../" or symlink escape returns 404 instead of leaking the filesystem:
+    # a "../", symlink escape, embedded NUL, or missing path returns 404:
     resp.file("reports/q3.pdf", root="exports")       # auto content-type
     resp.stream_file("exports/big.csv", root="exports")  # streamed
 
     resp.status_code = 201
     resp.headers["X-Custom"] = "value"
+    resp.link("/items?page=2", rel="next")  # appends a Link header
     resp.cookies["session"] = "abc123"
+    resp.set_cookie("sid", "abc", secure=True, partitioned=True)
 
     # Common response helpers:
     resp.created({"id": 1}, location="/items/1")  # 201 + Location
@@ -131,7 +133,8 @@ Common patterns::
     resp.problem(409, "Already exists")          # application/problem+json
 
     # Redirect (external targets allowed by default; pass
-    # allow_external=False to refuse off-site URLs):
+    # allow_external=False to refuse off-site URLs, including ones that only
+    # look relative until backslashes and control characters are normalized):
     resp.redirect("/dashboard")
 
 .. note::
@@ -139,8 +142,11 @@ Common patterns::
    Handlers can also *return* the body Flask-style instead of mutating
    ``resp``: ``return body``, ``return body, status``, or
    ``return body, status, headers``. Pydantic models and dataclasses serialize
-   natively. A supported return annotation validates the body and supplies its
-   OpenAPI/generated-client type; use ``response_model=False`` to opt out.
+   natively. A supported return annotation validates that returned value, or
+   ``resp.media``, and supplies the OpenAPI/generated-client type. A handler
+   that assigns ``resp.content``, ``resp.text``, a file, or a stream sends
+   that body unchanged; the model still documents the route. Use
+   ``response_model=False`` to opt out of both.
    Status-specific contracts use ``responses={404: ErrorModel}``, or a mapping
    with ``model`` plus additional OpenAPI metadata.
    ``resp.session`` is a read/write view of ``req.session`` and raises

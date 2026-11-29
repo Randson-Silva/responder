@@ -7,6 +7,97 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [v9.4.1] - 2026-11-09
+
+A patch release: a declared response model no longer turns a handler that
+writes its own body into a 500, and a response with no body stays empty.
+
+### Fixed
+
+- `response_model=` (and an inferred return annotation) validates and
+  serializes the structured channel only: a returned value, or `resp.media`.
+  A handler that assigns `resp.content`, `resp.text`, `resp.html`, a file, or
+  a stream sends that body unchanged. The model stays on the OpenAPI
+  operation and on the MCP tool `outputSchema`. `response_model=False` still
+  removes it from both. Previously those routes 500'd unless they opted out,
+  and opting out also dropped `outputSchema`.
+- A response that never sets a body is empty. It is no longer
+  content-negotiated into JSON `null`. Assign `resp.media = None` to send a
+  JSON null on purpose.
+- MCP tool descriptions taken from a docstring use the prose above a line
+  that is exactly `---`. The OpenAPI YAML below that line is left out. A
+  docstring that is only that YAML uses its operation `summary`, or is empty
+  when it has none. An explicit `description=` is kept as given, and OpenAPI
+  still reads the YAML block.
+
+## [v9.4.0] - 2026-11-09
+
+A minor release: mount routes as Model Context Protocol tools, and list
+them with `responder routes`.
+
+### Added
+
+- Opt-in Model Context Protocol endpoint. `api.mcp(path="/mcp")` or
+  `API(mcp=True)` exposes routes as MCP tools over Streamable HTTP.
+  Each tool's name, description (docstring or `summary=`), and JSON input
+  schema come from the same path parameters, `Query`/`Header`/`Cookie`
+  markers, and Pydantic bodies that already feed OpenAPI. `tools/call`
+  dispatches in-process through the normal request pipeline, so
+  dependencies, validation, and auth hooks still apply. `mcp=False` leaves
+  a route out; `api.mcp(include="explicit")` publishes only routes marked
+  `mcp=True`. No extra dependency.
+- `responder routes <target>` prints every registered route: HTTP methods,
+  path, endpoint name, request and response models, and dependencies.
+  `--json` prints the same rows as JSON.
+
+## [v9.3.0] - 2026-11-09
+
+A minor release: build URLs from the request, queue one-shot flash messages,
+append RFC 8288 `Link` headers, and set CHIPS partitioned cookies on every
+supported Python.
+
+### Added
+
+- `req.url_for(endpoint, **params)` builds a route URL from inside a view,
+  with the same rules as `api.url_for`. Pass `_external=True` to prefix the
+  current request's origin. `req.base_url` is that origin
+  (`scheme://host[:port]`).
+- One-shot session messages: `req.flash("Saved.")` queues a string, and
+  `req.flashes()` returns and clears the queue. `resp.render()` passes
+  `get_flashed_messages` into the template unless the caller supplies that
+  name. Requires sessions. At most 32 messages are kept.
+- `resp.link(url, rel="next")` appends an RFC 8288 `Link` header. Repeat it
+  for several relations; extra keywords become link parameters.
+- `resp.set_cookie(..., partitioned=True)` sets the CHIPS `Partitioned`
+  attribute. It requires `secure=True`. Python 3.14's `http.cookies` knows
+  the attribute; on 3.11–3.13 Responder registers it so the flag is still
+  emitted instead of raising. Pass the same flag to `resp.delete_cookie`
+  so the browser will drop the cookie.
+
+## [v9.2.1] - 2026-11-09
+
+Bug fixes for redirect classification, jailed file serving, byte ranges,
+and content negotiation.
+
+### Fixed
+
+- `resp.redirect(..., allow_external=False)` now classifies the URL a client
+  will actually follow. Tab, CR, LF, and NUL are removed and backslashes are
+  treated as slashes before the external check, and that normalized value is
+  what `Location` sends. A target such as `/\0/evil.example` or
+  `/\0\evil.example` is rejected with `400` instead of leaving as a
+  protocol-relative redirect after header scrubbing.
+- `resp.file()`, `resp.stream_file()`, and `resp.download()` with `root=`
+  return `404` for an embedded NUL, a missing path, a symlink loop, or
+  anything that is not a regular file. Those cases previously raised and
+  surfaced as `500`.
+- Byte ranges: the unit is case-insensitive and whitespace around `=` is
+  ignored (`Bytes = 0-9`), and a `bytes` range on an empty file is `416`
+  rather than a full `200`. Malformed ranges still serve the whole resource.
+- `Accept` `q` values that are non-numeric, non-finite, or outside `0..1`
+  are ignored (RFC 9110). `application/yaml;q=2` no longer outranks
+  `application/json;q=1`.
+
 ### Changed
 
 - Installation documentation now recommends `responder[orjson]` on
@@ -2501,7 +2592,11 @@ improvements. No existing call signatures change.
 
 - Conception!
 
-[Unreleased]: https://github.com/kennethreitz/responder/compare/v9.2.0..HEAD
+[Unreleased]: https://github.com/kennethreitz/responder/compare/v9.4.1..HEAD
+[v9.4.1]: https://github.com/kennethreitz/responder/compare/v9.4.0..v9.4.1
+[v9.4.0]: https://github.com/kennethreitz/responder/compare/v9.3.0..v9.4.0
+[v9.3.0]: https://github.com/kennethreitz/responder/compare/v9.2.1..v9.3.0
+[v9.2.1]: https://github.com/kennethreitz/responder/compare/v9.2.0..v9.2.1
 [v9.2.0]: https://github.com/kennethreitz/responder/compare/v9.1.0..v9.2.0
 [v9.1.0]: https://github.com/kennethreitz/responder/compare/v9.0.1..v9.1.0
 [v9.0.1]: https://github.com/kennethreitz/responder/compare/v9.0.0..v9.0.1

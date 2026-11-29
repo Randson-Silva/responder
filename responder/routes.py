@@ -19,6 +19,7 @@ from collections.abc import (
     Iterator,
     Mapping,
 )
+from http.cookies import Morsel
 from typing import Any, Union
 
 __all__ = [
@@ -214,7 +215,13 @@ def _copy_response_metadata(source: Response, target: Response) -> None:
         if key.lower() not in _BODY_FRAMING_HEADERS:
             target.headers[key] = value
     for key, morsel in list(source.cookies.items()):
-        target.cookies[key] = morsel.copy()
+        # typeshed types Morsel.copy() as a Morsel on some Python versions and
+        # as dict.copy() on others. Narrowing avoids a cast that is required
+        # on one and redundant on the other.
+        copied = morsel.copy()
+        if not isinstance(copied, Morsel):
+            raise TypeError("Morsel.copy() did not return a Morsel")
+        target.cookies[key] = copied
 
 
 def compile_path(path: str) -> tuple[re.Pattern, dict[str, type], dict[str, str]]:
@@ -1070,6 +1077,9 @@ class BaseRoute:
     #: Per-route CSRF override, snapshotted at registration; ``None`` inherits
     #: the app-wide ``API(csrf=...)`` default.
     _csrf: bool | None = None
+    #: Per-route MCP exposure, snapshotted at registration. ``None`` follows
+    #: the mount's include mode, ``False`` opts out, ``True`` opts in.
+    _mcp: bool | None = None
 
     def url(self, **params: Any) -> str:
         raise NotImplementedError()
@@ -1822,20 +1832,19 @@ class Route(BaseRoute):
             return
 
         kind = "media" if explicit_model else response_body_kind(resp_model)
+        # The model documents the route (OpenAPI, MCP outputSchema) even when
+        # the handler has already produced the bytes. A file, a stream, or
+        # raw content under a structured model is that body — send it
+        # unchanged instead of turning it into a 500. Inferred str/bytes
+        # contracts still validate ``content``, which is where a returned
+        # str or bytes is placed.
         if response._stream is not None or response._deferred_content is not None:
-            exc = TypeError(
-                "A streaming or file response cannot satisfy a typed response "
-                "contract; use response_model=False"
-            )
-            if getattr(scope.get("api"), "debug", False):
-                raise exc
-            self._response_model_failure(
-                scope, response, exc, model=resp_model, view=view
-            )
+            return
+        if response.content is not None and kind == "media":
             return
 
-        if response.media is not None or (response.content is None and kind == "media"):
-            value = response.media
+        if kind == "media" or response._media_set:
+            value = response.media if response._media_set else None
             target = "media"
         elif response.content is not None and kind in ("text", "bytes"):
             value = response.content
@@ -2402,17 +2411,19 @@ class Router:
         else:
             new_route = Route(route, endpoint, methods=methods, name=name)
 
-        # Freeze this registration's per-route CSRF override onto the Route
-        # itself. Reading it off the endpoint at dispatch time would leak the
-        # value across re-registrations of a shared function, or inherit it
-        # through a CBV's MRO. For classes, read the class's own __dict__ so a
-        # subclass never picks up a base's exemption. ``None`` = inherit the
-        # app-wide default.
+        # Freeze this registration's CSRF and MCP flags onto the Route.
+        # Reading them off the endpoint at dispatch time would leak the value
+        # across re-registrations of a shared function, or inherit it through
+        # a CBV's MRO. For classes, read the class's own __dict__ so a
+        # subclass never picks up a base's exemption. ``None`` inherits the
+        # app-wide default (CSRF) or the MCP mount's include mode.
         if inspect.isclass(endpoint):
             new_route._csrf = endpoint.__dict__.get("_csrf")
+            new_route._mcp = endpoint.__dict__.get("_mcp")
             route_response_models = endpoint.__dict__.get("_response_models", {})
         else:
             new_route._csrf = getattr(endpoint, "_csrf", None)
+            new_route._mcp = getattr(endpoint, "_mcp", None)
             route_response_models = getattr(endpoint, "_response_models", {})
         if isinstance(new_route, Route):
             new_route._response_models = dict(route_response_models or {})

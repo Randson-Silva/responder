@@ -5,6 +5,8 @@ import functools
 import hashlib
 import inspect
 import json
+import math
+import stat
 from collections.abc import Callable
 from datetime import UTC, datetime
 from email.utils import format_datetime, parsedate_to_datetime
@@ -350,14 +352,26 @@ def _parse_accept(header: str) -> list[tuple[str, str, float]]:
         for param in params.split(";"):
             key, _, value = param.partition("=")
             if key.strip().lower() == "q":
+                # RFC 9110 §12.4.2: an invalid parameter is ignored, so a
+                # missing, non-numeric, non-finite, or out-of-range q stays
+                # at the default of 1. ``q=2`` must not outrank a real q=1.
                 try:
-                    quality = float(value.strip())
+                    parsed = float(value.strip())
                 except ValueError:
-                    quality = 1.0
+                    continue
+                if not math.isfinite(parsed) or parsed < 0.0 or parsed > 1.0:
+                    continue
+                quality = parsed
         # Keep an absent subtype empty (a bare "yaml" token) rather than
         # widening it to "*", so it doesn't match unrelated media types.
         ranges.append((type_.strip() or "*", subtype.strip(), quality))
     return ranges
+
+
+# Session key for one-shot messages. A private name so it doesn't collide
+# with an application key called "flashes".
+_FLASH_SESSION_KEY = "_responder_flashes"
+_MAX_FLASHES = 32
 
 
 class Request:
@@ -409,6 +423,79 @@ class Request:
                 "are on by default unless you passed sessions=False)."
             )
         return self._starlette.session
+
+    def flash(self, message: str, *, category: str = "message") -> None:
+        """Store a one-shot message in the session.
+
+        The next call to :meth:`flashes` (or ``get_flashed_messages()`` inside
+        a template rendered with :meth:`Response.render`) returns it and
+        removes it. Requires sessions; see :attr:`session`.
+
+        Messages are strings so they survive the signed-cookie session.
+        At most 32 are kept; older ones are dropped.
+
+        Usage::
+
+            req.flash("Saved.")
+            req.flash("Name is required.", category="error")
+
+        """
+        if not isinstance(message, str) or not isinstance(category, str):
+            raise TypeError("flash() message and category must be strings")
+        pending = self._read_flashes()
+        pending.append([category, message])
+        del pending[:-_MAX_FLASHES]
+        # Reassign so Starlette marks the session modified. Mutating the
+        # list already stored in the session would not.
+        self.session[_FLASH_SESSION_KEY] = pending
+
+    def flashes(
+        self, *, category: str | None = None, with_categories: bool = False
+    ) -> list[Any]:
+        """Return pending flash messages and remove them from the session.
+
+        :param category: If given, return only that category and leave the rest
+            queued.
+        :param with_categories: If ``True``, return ``(category, message)``
+            pairs instead of bare messages.
+
+        Usage::
+
+            for note in req.flashes():
+                ...
+            errors = req.flashes(category="error")
+
+        """
+        if category is not None and not isinstance(category, str):
+            raise TypeError("flashes() category must be a string")
+        pending = self._read_flashes()
+        if category is None:
+            picked, rest = pending, []
+        else:
+            picked = [item for item in pending if item[0] == category]
+            rest = [item for item in pending if item[0] != category]
+        if rest:
+            self.session[_FLASH_SESSION_KEY] = rest
+        elif _FLASH_SESSION_KEY in self.session:
+            self.session.pop(_FLASH_SESSION_KEY, None)
+        if with_categories:
+            return [(item[0], item[1]) for item in picked]
+        return [item[1] for item in picked]
+
+    def _read_flashes(self) -> list[list[str]]:
+        raw = self.session.get(_FLASH_SESSION_KEY, [])
+        if not isinstance(raw, list):
+            return []
+        queue: list[list[str]] = []
+        for item in raw:
+            if (
+                isinstance(item, (list, tuple))
+                and len(item) == 2
+                and isinstance(item[0], str)
+                and isinstance(item[1], str)
+            ):
+                queue.append([item[0], item[1]])
+        return queue
 
     @property
     def csrf_token(self):
@@ -496,6 +583,44 @@ class Request:
         if self._url is None:
             self._url = urlparse(self.full_url)
         return self._url
+
+    @property
+    def base_url(self) -> str:
+        """The request's origin, ``scheme://host[:port]``, with no path.
+
+        Pair it with :meth:`url_for` when you need an absolute link and
+        ``_external=False`` (the default) only gave you a path.
+        """
+        parts = urlparse(self.full_url)
+        return f"{parts.scheme}://{parts.netloc}"
+
+    def url_for(self, endpoint: Any, /, **params: Any) -> str:
+        """Build a URL for a registered route, from inside a view.
+
+        Same reversal rules as :meth:`API.url_for`: pass the view function
+        or its ``name=``. Pass ``_external=True`` to prefix the current
+        request's origin (``https://example.com/users/1``). ``_external`` is
+        reserved so a route parameter named ``external`` still works.
+
+        Usage::
+
+            resp.redirect(req.url_for(user_detail, id=user_id))
+            resp.media = {"url": req.url_for("user_detail", id=1, _external=True)}
+
+        """
+        if self.api is None:
+            raise RuntimeError(
+                "req.url_for() requires the request to be bound to an API"
+            )
+        external = bool(params.pop("_external", False))
+        path = self.api.url_for(endpoint, **params)
+        if not external:
+            return path
+        if path.startswith(("http://", "https://", "//")):
+            return path
+        if not path.startswith("/"):
+            path = "/" + path
+        return self.base_url + path
 
     @property
     def cookies(self) -> dict:
@@ -868,16 +993,22 @@ class RangeNotSatisfiable(Exception):
 _MAX_BYTE_RANGES = 16
 
 
-def _parse_byte_range(header, size):
+def _parse_byte_range(header: str | None, size: int) -> list[tuple[int, int]] | None:
     """Parse a ``Range`` header against a resource of ``size``.
 
     Returns a list of ``(start, end)`` inclusive ranges, ``None`` when the
     header is absent or malformed (serve the full resource), or raises
     :class:`RangeNotSatisfiable` (→ 416).
+
+    The unit token is case-insensitive and optional whitespace around ``=``
+    is ignored (``Bytes = 0-9``). A bytes range on an empty representation
+    is unsatisfiable (RFC 9110 §14.1.2) rather than silently ignored.
     """
-    if not header or not header.startswith("bytes=") or size == 0:
+    if not header:
         return None
-    range_specs = header[len("bytes=") :]
+    units, sep, range_specs = header.partition("=")
+    if sep != "=" or units.strip().lower() != "bytes":
+        return None
     if range_specs.count(",") >= _MAX_BYTE_RANGES:
         return None
     specs = [part.strip() for part in range_specs.split(",")]
@@ -966,27 +1097,54 @@ def _resolve_within(path, root):
 
     ``path`` is treated as relative to ``root`` (a leading ``/`` is ignored),
     and symlinks are followed before the containment check, so neither ``..``
-    nor a symlink can reach outside ``root``.
+    nor a symlink can reach outside ``root``. An embedded NUL (which
+    ``pathlib`` rejects), a missing path, or anything that is not a regular
+    file is also a 404 — user-controlled names must not surface as 500s.
     """
     from pathlib import Path
 
-    base = Path(root).resolve()
-    target = (base / str(path).lstrip("/")).resolve()
     try:
+        base = Path(root).resolve()
+        target = (base / str(path).lstrip("/")).resolve()
         target.relative_to(base)
-    except ValueError:
+        info = target.stat()
+    except (OSError, RuntimeError, ValueError):
+        # RuntimeError: a symlink loop. ValueError: an embedded NUL, or a
+        # path that resolves outside root. OSError: missing, not a file, or
+        # otherwise unreadable. All of these are a 404 for a jailed lookup.
         raise HTTPException(status_code=404, detail="Not found") from None
+    if not stat.S_ISREG(info.st_mode):
+        raise HTTPException(status_code=404, detail="Not found")
     return target
 
 
-def _is_external_url(location):
+# Dropped before a Location is classified or emitted. Header serialization
+# strips CR/LF/NUL, and browsers drop ASCII tab before parsing a URL
+# (WHATWG URL). Checking the raw string lets ``/\x00/evil.com`` pass as
+# relative and leave as the protocol-relative ``//evil.com``.
+_LOCATION_DROPPED = frozenset("\t\r\n\x00")
+
+
+def _normalize_redirect_location(location: str) -> str:
+    """The Location a client will actually follow.
+
+    Removes the control characters header serialization and browsers discard,
+    and turns backslashes into slashes, so the external-URL check and the
+    header agree.
+    """
+    cleaned = "".join(ch for ch in location if ch not in _LOCATION_DROPPED)
+    return cleaned.replace("\\", "/")
+
+
+def _is_external_url(location: str) -> bool:
     """Whether ``location`` points off-site (absolute, or protocol-relative).
 
-    Browsers normalize backslashes to forward slashes and ignore leading
-    control/whitespace when resolving a ``Location``, so ``/\\evil.com`` and
-    friends are treated as protocol-relative — normalize before classifying.
+    Browsers normalize backslashes to forward slashes and ignore tab, CR, LF,
+    and NUL when resolving a ``Location``, so ``/\\evil.com`` and a NUL
+    between the slashes are treated as protocol-relative — normalize before
+    classifying. Leading spaces are ignored for the check only.
     """
-    norm = location.replace("\\", "/").lstrip(" \t\r\n\x00")
+    norm = _normalize_redirect_location(location).lstrip(" ")
     if norm.startswith("//"):
         return True
     parsed = urlparse(norm)
@@ -1159,6 +1317,39 @@ def content_setter(mimetype):
     return property(fget=getter, fset=setter)
 
 
+def _enable_partitioned_cookie_attribute() -> None:
+    """Register the ``Partitioned`` cookie flag on Pythons older than 3.14.
+
+    CPython 3.14 added it to ``http.cookies``. Earlier versions raise
+    ``CookieError`` for an unknown morsel key, so teach those class tables
+    the same boolean flag. The change is process-wide and idempotent.
+    """
+    from http.cookies import Morsel
+
+    reserved = getattr(Morsel, "_reserved", None)
+    if isinstance(reserved, dict) and "partitioned" not in reserved:
+        reserved["partitioned"] = "Partitioned"
+    flags = getattr(Morsel, "_flags", None)
+    if isinstance(flags, set) and "partitioned" not in flags:
+        flags.add("partitioned")
+
+
+def _set_partitioned_cookie(morsel: Any, *, secure: bool) -> None:
+    """Mark a cookie ``Partitioned`` (CHIPS).
+
+    ``Partitioned`` without ``Secure`` is rejected on every Python.
+    On 3.11–3.13 the attribute is registered with ``http.cookies`` first,
+    so the flag is still emitted instead of raising.
+    """
+    if not secure:
+        raise ValueError(
+            "Partitioned cookies must be Secure. Pass secure=True; "
+            "browsers ignore Partitioned without Secure."
+        )
+    _enable_partitioned_cookie_attribute()
+    morsel["partitioned"] = True
+
+
 class Response:
     """An HTTP response, passed to each view as the second argument.
 
@@ -1168,7 +1359,7 @@ class Response:
 
     :var text: Set the response body as plain text (sets ``Content-Type: text/plain``).
     :var html: Set the response body as HTML (sets ``Content-Type: text/html``).
-    :var media: Set a Python object (dict, list) to be serialized as JSON (or negotiated format).
+    :var media: Set a Python object (dict, list) to be serialized as JSON (or negotiated format). Leave it unset for an empty body; assign ``None`` to send JSON ``null``.
     :var content: Set the raw response body as bytes.
     :var status_code: The HTTP status code (e.g. ``200``, ``404``). Defaults to ``200`` if not set.
     :var headers: A case-insensitive (case-preserving) dict of response headers.
@@ -1183,7 +1374,8 @@ class Response:
         "status_code",
         "content",
         "encoding",
-        "media",
+        "_media",
+        "_media_set",
         "headers",
         "formats",
         "cookies",
@@ -1204,13 +1396,33 @@ class Response:
     text = content_setter("text/plain")
     html = content_setter("text/html")
 
+    @property
+    def media(self) -> Any:
+        """Value serialized by content negotiation.
+
+        Unset until assigned. An explicit ``None`` is JSON ``null``; a
+        response that never assigns ``media`` (and sets no other body) is
+        empty instead.
+        """
+        return self._media
+
+    @media.setter
+    def media(self, value: Any) -> None:
+        self._media = value
+        self._media_set = True
+
+    def _clear_media(self) -> None:
+        """Forget any assigned media value, including an explicit ``None``."""
+        self._media = None
+        self._media_set = False
+
     def __init__(self, req, *, formats, auto_etag=False, auto_vary=False):
         self.req = req
         self.status_code: int | None = None
         self.content = None
         self.mimetype = None
         self.encoding = DEFAULT_ENCODING
-        self.media = None
+        self._clear_media()
         self._stream = None
         self._typed_stream = None
         self._discarded_typed_streams = []
@@ -1456,8 +1668,9 @@ class Response:
         :param content_type: Optional MIME type override.
         :param chunk_size: Size of chunks to read (default 8192 bytes).
         :param root: If given, ``path`` is resolved under this directory and any
-                     attempt to escape it (via ``..`` or a symlink) yields a
-                     ``404`` — use this whenever ``path`` is built from user input.
+                     attempt to escape it (via ``..`` or a symlink), an embedded
+                     NUL, or a missing/non-file path yields a ``404`` — use this
+                     whenever ``path`` is built from user input.
         :param conditional: If ``True`` (default), set a stat-based ETag and
                      ``Last-Modified`` so conditional requests get a ``304``.
         """
@@ -1537,8 +1750,9 @@ class Response:
         :param path: Path to the file to serve.
         :param content_type: Optional MIME type override.
         :param root: If given, ``path`` is resolved under this directory and any
-                     attempt to escape it (via ``..`` or a symlink) yields a
-                     ``404`` — use this whenever ``path`` is built from user input.
+                     attempt to escape it (via ``..`` or a symlink), an embedded
+                     NUL, or a missing/non-file path yields a ``404`` — use this
+                     whenever ``path`` is built from user input.
         :param conditional: If ``True`` (default), set a stat-based ETag and
                      ``Last-Modified`` so conditional requests get a ``304``
                      (and the file's bytes aren't read to compute it).
@@ -1615,7 +1829,8 @@ class Response:
                          Defaults to the file's own name.
         :param content_type: Optional MIME type override.
         :param root: If given, ``path`` is resolved under this directory and any
-                     escape attempt yields a ``404`` (see :meth:`file`).
+                     escape, embedded NUL, or missing path yields a ``404``
+                     (see :meth:`file`).
         """
         from pathlib import Path
 
@@ -1641,11 +1856,17 @@ class Response:
             def home(req, resp):
                 resp.render("home.html", user="kenneth")
 
+        Templates also receive ``get_flashed_messages`` (see :meth:`Request.flash`)
+        unless the caller passed that name itself. Calling it in the template
+        consumes the queued messages.
         """
         if self.req.api is None:
             raise RuntimeError(
                 "resp.render() requires the Response to be bound to an API"
             )
+        # Flask-compatible helper. Consumes flashes only when the template
+        # calls it, and only if the caller didn't supply their own.
+        kwargs.setdefault("get_flashed_messages", self.req.flashes)
         self.html = self.req.api.template(template, *args, **kwargs)
 
     def background(self, func, *args, **kwargs):
@@ -1672,7 +1893,7 @@ class Response:
     def reset_for_error(self):
         """Discard a previously prepared success response before framework errors."""
         self.content = None
-        self.media = None
+        self._clear_media()
         self.mimetype = None
         self._stream = None
         if self._typed_stream is not None:
@@ -1689,7 +1910,7 @@ class Response:
 
     def _reset_body(self) -> None:
         self.content = None
-        self.media = None
+        self._clear_media()
         self.mimetype = None
         self._stream = None
         if self._typed_stream is not None:
@@ -1828,8 +2049,12 @@ class Response:
         :param allow_external: If ``False``, refuse (with a ``400``) to redirect
                                to an absolute or protocol-relative URL — pass
                                this whenever ``location`` comes from user input,
-                               to prevent open redirects.
+                               to prevent open redirects. Backslashes and
+                               tab/CR/LF/NUL characters are normalized away
+                               before that check, matching what browsers and
+                               header serialization will do with the value.
         """
+        location = _normalize_redirect_location(location)
         if not allow_external and _is_external_url(location):
             raise HTTPException(
                 status_code=400, detail="Refusing to redirect to an external URL"
@@ -1878,6 +2103,13 @@ class Response:
                 content = content.encode(self.encoding)
             return (content, headers)
 
+        # No body was assigned. Negotiating an implicit None would emit JSON
+        # ``null`` (and ``Vary: Accept``). Header-only handlers, such as a
+        # redirect that only sets ``Location``, send an empty body instead.
+        # ``resp.media = None`` is explicit and still serializes as ``null``.
+        if not self._media_set:
+            return (b"", {})
+
         # Try formats in the client's q-ranked Accept preference order
         # (RFC 9110 §12.5.1). Ties — including the no-Accept-header case,
         # where every format scores 1.0 — keep registration order, so JSON
@@ -1908,6 +2140,7 @@ class Response:
         secure=False,
         httponly=True,
         samesite="lax",
+        partitioned=False,
     ):
         """Set a cookie on the response with full control over directives.
 
@@ -1921,6 +2154,10 @@ class Response:
         :param httponly: If ``True`` (default), cookie is inaccessible to JavaScript.
         :param samesite: Cross-site behavior: ``"lax"`` (default), ``"strict"``,
                          ``"none"``, or ``None`` to omit the directive.
+        :param partitioned: If ``True``, set the ``Partitioned`` (CHIPS)
+                         attribute. Requires ``secure=True``. Python 3.14's
+                         ``http.cookies`` knows the attribute; on 3.11–3.13
+                         Responder registers it so the flag is still emitted.
 
         Usage::
 
@@ -1944,6 +2181,8 @@ class Response:
         morsel["httponly"] = httponly
         if samesite is not None:
             morsel["samesite"] = samesite
+        if partitioned:
+            _set_partitioned_cookie(morsel, secure=bool(secure))
 
     def delete_cookie(
         self,
@@ -1954,11 +2193,12 @@ class Response:
         secure=False,
         httponly=True,
         samesite="lax",
+        partitioned=False,
     ):
         """Expire a cookie on the client (empty value, ``Max-Age=0``).
 
-        Pass the same ``path``/``domain`` the cookie was set with so the browser
-        matches and drops it.
+        Pass the same ``path``/``domain``/``secure``/``partitioned`` the cookie
+        was set with so the browser matches and drops it.
 
         Usage::
 
@@ -1975,6 +2215,7 @@ class Response:
             secure=secure,
             httponly=httponly,
             samesite=samesite,
+            partitioned=partitioned,
         )
 
     def vary(self, *values):
@@ -1989,6 +2230,48 @@ class Response:
         merged = _merge_header_tokens(self.headers.get("Vary"), *values)
         if merged:
             self.headers["Vary"] = merged
+
+    def link(
+        self,
+        url: str,
+        *,
+        rel: str,
+        title: str | None = None,
+        type: str | None = None,  # noqa: A002
+        **params: str,
+    ) -> None:
+        """Append an :rfc:`8288` ``Link`` header.
+
+        Repeated calls build one comma-separated header, so pagination,
+        canonical URLs, and described-by links can share it::
+
+            resp.link("/items?page=2", rel="next")
+            resp.link("/schema", rel="describedby", type="application/json")
+
+        ``rel`` is required. Extra keywords become link parameters
+        (``hreflang="en"``). Control characters are stripped so a
+        user-supplied URL cannot inject headers.
+        """
+        if not isinstance(url, str) or not url:
+            raise ValueError("link() url must be a non-empty string")
+        if not isinstance(rel, str) or not rel:
+            raise ValueError("link() rel must be a non-empty string")
+
+        def _param(value: object) -> str:
+            text = str(value).replace("\r", "").replace("\n", "").replace("\x00", "")
+            return text.replace("\\", "\\\\").replace('"', '\\"')
+
+        target = _param(url).replace(">", "%3E")
+        parts = [f"<{target}>", f'rel="{_param(rel)}"']
+        if title is not None:
+            parts.append(f'title="{_param(title)}"')
+        if type is not None:
+            parts.append(f'type="{_param(type)}"')
+        for key, value in params.items():
+            parts.append(f'{_param(key)}="{_param(value)}"')
+        entry = "; ".join(parts)
+        existing = self.headers.get("Link")
+        self.headers["Link"] = entry if not existing else f"{existing}, {entry}"
 
     def _prepare_cookies(self, starlette_response):
         cookie_header = (
@@ -2166,6 +2449,7 @@ class Response:
                     and self._stream is None
                     and self.content is None
                     and self._deferred_content is None
+                    and self._media_set
                 ):
                     self.vary("Accept")
                 not_modified = StarletteResponse(
